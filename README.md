@@ -1,11 +1,13 @@
 > [!NOTE]
-> **Fork of [OpenHands/software-agent-sdk](https://github.com/OpenHands/software-agent-sdk) (based on v1.62.0) with fixes for large Docker WebSocket frames and Responses API cache-write token accounting.**
+> **Fork of [OpenHands/software-agent-sdk](https://github.com/OpenHands/software-agent-sdk) (based on v1.62.0) with fixes for large Docker WebSocket frames, Responses API cache-write token accounting, and cryptography 51 key compatibility.**
 >
 > `bridge_websocket` in `openhands-agent-server/openhands/agent_server/docker_runtime/proxy.py` opened the upstream (conversation container) socket with the `websockets` default `max_size` of 1 MiB. Any bigger event (a large observation or file) closed the proxied socket with code 1009, and the UI kept reconnecting. The fork passes `max_size=None`, so the inner server keeps owning its frame limits. Regression test: `tests/agent_server/docker_runtime/test_proxy.py::test_websocket_bridge_forwards_frame_over_default_max_size`.
 >
 > WebSocket fix branches: `fix/docker-websocket-frame-size` (on v1.58.2) and `fix/docker-websocket-frame-size-v1.55.1` (backport).
 >
 > Responses API usage normalization preserves `input_tokens_details.cache_write_tokens` instead of recording zero, including counts reported through OpenRouter. Missing or null counts still default to zero; historical metrics already stored as zero are not repaired. Regression coverage: `tests/sdk/llm/test_llm_telemetry.py`. Branch: `fix/responses-cache-write-accounting` ([PR #4](https://github.com/xpopov/software-agent-sdk/pull/4)).
+>
+> Fernet key derivation now URL-safe Base64 encodes the existing SHA-256 digest, as required by cryptography 51. The underlying key bytes are unchanged: keep `OH_SECRET_KEY` in `.env` exactly as it is, including any `+` or `/` characters. Previously encrypted settings and LLM keys remain readable, including through previous-key rotation; no migration or `cryptography<51` pin is needed for this fix. Deploy this fix before or alongside upgrading to cryptography 51, allowing the dependency upgrade through the normal seven-day release-age policy without forcing a lockfile update. All 68 cipher and secret-serialization tests passed on both cryptography 50.0.2 and 51.0.0. Regression coverage includes ciphertext generated with cryptography 50.0.2: `tests/sdk/utils/test_cipher.py` and `tests/sdk/utils/test_pydantic_secrets.py`. Branch: `fix/fernet-urlsafe-encoding`.
 
 <a name="readme-top"></a>
 

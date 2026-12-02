@@ -2,10 +2,63 @@
 
 from base64 import urlsafe_b64encode
 
+import pytest
 from cryptography.fernet import Fernet
 from pydantic import SecretStr
 
 from openhands.sdk.utils.cipher import Cipher
+
+
+@pytest.mark.parametrize(
+    ("secret_key", "legacy_token"),
+    [
+        pytest.param(
+            "legacy-secret-0",
+            "gAAAAABrEATN5SKA60Lw-NiW0VqwZpYdXIp-PwFwBiXNBscHfEdc3buI_WEH5GQ0HVI"
+            "us126ymUQeaMLc6tbdX1-ylBB_0KtYcP1AbhfE3jJTST51mgUklE=",
+            id="derived-key-with-plus-and-slash",
+        ),
+        pytest.param(
+            "abc+/not-url-safe",
+            "gAAAAABrEATNwGjKDqEQIenJxfANs1yPJGrozgWOiUgz4VKuIiVT2PgDmkaS3oFNR1MW"
+            "GRYg_Qyq5SlwqP5aedg_U3X71zILJgJNcJF1BQHDmBhDZtBgroU=",
+            id="non-urlsafe-secret",
+        ),
+        pytest.param(
+            "urlsafe_secret-unchanged",
+            "gAAAAABrEATNupmiDG8RFuXhiVNxw4wbKWSft3b4Nol0NP843n_eBaX_YSMP18R8cD_M"
+            "PppQOTj2-LurtS__aOkvS_vdKdqUV3EmzcTiWjk7UnWCq2QJw30=",
+            id="urlsafe-secret-with-non-urlsafe-derived-key",
+        ),
+        pytest.param(
+            "legacy-secret-2",
+            "gAAAAABrEATNG_-pJ1aRzsCqL2BMZadrBcXzr6SHL-mo0BxXxxsUkLKkw8YO_GE7XjZp5"
+            "zAoYnqZZcUlygS6o9ICMCROoU5qCIVCElwxYDowse1WTDA-gSY=",
+            id="already-urlsafe-derived-key",
+        ),
+    ],
+)
+def test_cipher_reads_and_rotates_legacy_standard_base64_tokens(
+    secret_key: str, legacy_token: str
+):
+    """Tokens from cryptography 50.0.2's standard-Base64 derivation stay readable."""
+    secret = SecretStr("legacy-llm-api-key")
+    cipher = Cipher(secret_key)
+    assert cipher.decrypt(legacy_token) == secret
+    assert cipher.is_current(legacy_token)
+    assert cipher.rotate(legacy_token) == legacy_token
+
+    fresh_token = cipher.encrypt(secret)
+    assert fresh_token is not None
+    assert Cipher(secret_key).decrypt(fresh_token) == secret
+
+    rotated_cipher = Cipher("replacement-key", previous_keys=[secret_key])
+    assert rotated_cipher.decrypt(legacy_token) == secret
+    assert not rotated_cipher.is_current(legacy_token)
+    rotated_token = rotated_cipher.rotate(legacy_token)
+    assert rotated_token is not None
+    assert Cipher("replacement-key").decrypt(rotated_token) == secret
+    assert not cipher.is_current(rotated_token)
 
 
 def test_cipher_encrypt_decrypt():
