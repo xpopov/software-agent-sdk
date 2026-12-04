@@ -110,7 +110,7 @@ class Cipher:
 
     @staticmethod
     def _derive_fernet(key: str) -> Fernet:
-        # URL-safe encoding preserves the derived bytes used by existing ciphertext.
+        # Hash the key to make sure we have a 256 bit value.
         return Fernet(urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))
 
     def _get_multi_fernet(self) -> MultiFernet:
