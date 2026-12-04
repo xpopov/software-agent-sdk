@@ -106,7 +106,7 @@ def conversation_no_bash(agent_no_bash: Agent, tmp_path) -> LocalConversation:
 
 
 def test_agent_configures_bash_tools_env_provider(
-    conversation: LocalConversation, terminal_executor: TerminalExecutor, agent: Agent
+    conversation: LocalConversation, terminal_executor: TerminalExecutor
 ):
     """Test that bash executor works with conversation secrets."""
     # Add secrets to conversation
@@ -117,8 +117,7 @@ def test_agent_configures_bash_tools_env_provider(
         }
     )
 
-    # Get the bash tool from agent
-    bash_tool = agent.tools_map["terminal"]
+    bash_tool = conversation.agent.tools_map["terminal"]
 
     assert bash_tool is not None
     assert bash_tool.executor is not None
