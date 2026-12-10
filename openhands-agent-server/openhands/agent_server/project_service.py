@@ -262,6 +262,17 @@ class ProjectService:
             "projects", self.stores.settings if self.stores else None
         )
 
+    async def is_member(self, conversation_id: UUID) -> bool:
+        record = self.conversations._conversation_records.get(conversation_id)
+        current_tags = record.stored.tags if record is not None else None
+        if current_tags is None:
+            event_service = await self.conversations.get_event_service(conversation_id)
+            if event_service is not None:
+                current_tags = event_service.stored.tags
+        return (
+            current_tags is not None and await self.member_of(current_tags) is not None
+        )
+
     async def member_of(self, tags: Mapping[str, str]) -> ProjectItem | None:
         """The project a conversation with ``tags`` is a member of.
 
@@ -464,6 +475,23 @@ class ProjectService:
             Unprocessable: If the tags would make the conversation a member.
         """
         if request.tags is None:
+            if "display_parent_conversation_id" in request.model_fields_set:
+                record = self.conversations._conversation_records.get(conversation_id)
+                current_tags = record.stored.tags if record is not None else None
+                if current_tags is None:
+                    event_service = await self.conversations.get_event_service(
+                        conversation_id
+                    )
+                    if event_service is not None:
+                        current_tags = event_service.stored.tags
+                if (
+                    current_tags is not None
+                    and await self.member_of(current_tags) is not None
+                ):
+                    raise Unprocessable(
+                        "Cannot change display_parent_conversation_id on a project "
+                        "conversation"
+                    )
             return await self.conversations.update_conversation(
                 conversation_id, request
             )
@@ -473,6 +501,11 @@ class ProjectService:
                 return False
             current = event_service.stored.tags
             if await self.member_of(current) is not None:
+                if "display_parent_conversation_id" in request.model_fields_set:
+                    raise Unprocessable(
+                        "Cannot change display_parent_conversation_id on a project "
+                        "conversation"
+                    )
                 tags = _client_tags(current, request.tags)
             elif await self.member_of(request.tags) is not None:
                 raise Unprocessable(
@@ -754,6 +787,7 @@ class ProjectService:
         config = {
             name: getattr(coordinator, name) for name in ConversationConfig.model_fields
         }
+        config.pop("display_parent_conversation_id", None)
         config.update(
             conversation_id=worker_id,
             parent_conversation_id=coordinator_id,

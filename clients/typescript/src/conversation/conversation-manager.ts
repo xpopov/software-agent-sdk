@@ -222,6 +222,8 @@ export class ConversationManager {
       initialMessage?: string;
       maxIterations?: number;
       maxBudgetPerRun?: number | null;
+      parentConversationId?: string | null;
+      displayParentConversationId?: string | null;
       stuckDetection?: boolean;
       workingDir?: string;
       userId?: string;
@@ -236,6 +238,8 @@ export class ConversationManager {
     const conversation = new RemoteConversation(agent, workspace, {
       maxIterations: options.maxIterations,
       maxBudgetPerRun: options.maxBudgetPerRun,
+      parentConversationId: options.parentConversationId,
+      displayParentConversationId: options.displayParentConversationId,
       stuckDetection: options.stuckDetection,
       userId: options.userId,
     });
@@ -244,6 +248,8 @@ export class ConversationManager {
       initialMessage: options.initialMessage,
       maxIterations: options.maxIterations,
       maxBudgetPerRun: options.maxBudgetPerRun,
+      parentConversationId: options.parentConversationId,
+      displayParentConversationId: options.displayParentConversationId,
       stuckDetection: options.stuckDetection,
       userId: options.userId,
     });
@@ -352,6 +358,8 @@ export class ConversationManager {
       initialMessage?: string;
       maxIterations?: number;
       maxBudgetPerRun?: number | null;
+      parentConversationId?: string | null;
+      displayParentConversationId?: string | null;
       stuckDetection?: boolean;
       workingDir?: string;
       userId?: string;
@@ -373,6 +381,12 @@ export class ConversationManager {
       stuck_detection: options.stuckDetection ?? true,
       workspace: { type: 'local', working_dir: options.workingDir || '/tmp' },
       user_id: options.userId ?? null,
+      ...(options.parentConversationId !== undefined
+        ? { parent_conversation_id: options.parentConversationId }
+        : {}),
+      ...(options.displayParentConversationId !== undefined
+        ? { display_parent_conversation_id: options.displayParentConversationId }
+        : {}),
     };
 
     const response = await this.client.post<ACPConversationInfo>('/api/conversations', request);

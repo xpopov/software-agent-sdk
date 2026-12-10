@@ -50,6 +50,15 @@ export interface RemoteConversationOptions extends BaseConversationOptions {
    */
   maxBudgetPerRun?: number | null;
   /**
+   * Optional runtime parent conversation ID.
+   */
+  parentConversationId?: string | null;
+  /**
+   * Optional display parent conversation ID. Omit on create to materialize
+   * `parent_conversation_id`; pass `null` for top-level display.
+   */
+  displayParentConversationId?: string | null;
+  /**
    * Optional user ID to associate with server-side observability traces.
    */
   userId?: string;
@@ -101,6 +110,8 @@ export class RemoteConversation implements IConversation {
   private userId?: string;
   private maxIterations?: number;
   private maxBudgetPerRun?: number | null;
+  private parentConversationId?: string | null;
+  private displayParentConversationId?: string | null;
   private stuckDetection?: boolean;
 
   constructor(
@@ -117,6 +128,8 @@ export class RemoteConversation implements IConversation {
     this.userId = options.userId;
     this.maxIterations = options.maxIterations;
     this.maxBudgetPerRun = options.maxBudgetPerRun;
+    this.parentConversationId = options.parentConversationId;
+    this.displayParentConversationId = options.displayParentConversationId;
     this.stuckDetection = options.stuckDetection;
 
     this.client = new HttpClient({
@@ -154,6 +167,8 @@ export class RemoteConversation implements IConversation {
       initialMessage?: string;
       maxIterations?: number;
       maxBudgetPerRun?: number | null;
+      parentConversationId?: string | null;
+      displayParentConversationId?: string | null;
       stuckDetection?: boolean;
       hookConfig?: HookConfig;
       userId?: string;
@@ -180,6 +195,14 @@ export class RemoteConversation implements IConversation {
     // Start options take precedence over the constructor options
     const hookConfig = options.hookConfig ?? this.hookConfig ?? undefined;
     const userId = options.userId ?? this.userId ?? undefined;
+    const parentConversationId =
+      options.parentConversationId !== undefined
+        ? options.parentConversationId
+        : this.parentConversationId;
+    const displayParentConversationId =
+      options.displayParentConversationId !== undefined
+        ? options.displayParentConversationId
+        : this.displayParentConversationId;
 
     const request: CreateConversationRequest = {
       agent: this.agent,
@@ -191,6 +214,12 @@ export class RemoteConversation implements IConversation {
       workspace: { type: 'local', working_dir: this.workspace.workingDir },
       hook_config: hookConfig ?? null,
       user_id: userId ?? null,
+      ...(parentConversationId !== undefined
+        ? { parent_conversation_id: parentConversationId }
+        : {}),
+      ...(displayParentConversationId !== undefined
+        ? { display_parent_conversation_id: displayParentConversationId }
+        : {}),
     };
 
     const response = await this.client.post<ConversationInfo>('/api/conversations', request);

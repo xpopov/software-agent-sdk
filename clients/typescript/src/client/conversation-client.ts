@@ -57,6 +57,13 @@ export interface CreateConversationPayload {
   agent_settings?: unknown;
   /** Positive USD limit on accumulated conversation cost; a step may overshoot. */
   max_budget_per_run?: number | null;
+  parent_conversation_id?: string | null;
+  /**
+   * Optional ID of the conversation this one is grouped beneath for display.
+   * Omit on create to materialize `parent_conversation_id`; send `null` for
+   * top-level display.
+   */
+  display_parent_conversation_id?: string | null;
   [key: string]: unknown;
 }
 

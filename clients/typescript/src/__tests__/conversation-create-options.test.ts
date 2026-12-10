@@ -96,4 +96,53 @@ describe('conversation create options', () => {
 
     expect(bodies[0]).toHaveProperty('max_budget_per_run', 3);
   });
+
+  it('preserves undefined vs null vs UUID for display_parent_conversation_id across create and update', async () => {
+    const manager = new ConversationManager({ host });
+    const parentUuid = '11111111-1111-4111-8111-111111111111';
+    const displayUuid = '22222222-2222-4222-8222-222222222222';
+
+    // 1. Omitted -> key absent
+    await manager.createConversation(agent, { parentConversationId: parentUuid });
+    expect(bodies[0]).toHaveProperty('parent_conversation_id', parentUuid);
+    expect(Object.prototype.hasOwnProperty.call(bodies[0], 'display_parent_conversation_id')).toBe(
+      false
+    );
+
+    // 2. Explicit null -> key present with null
+    await manager.createConversation(agent, {
+      parentConversationId: parentUuid,
+      displayParentConversationId: null,
+    });
+    expect(bodies[1]).toHaveProperty('display_parent_conversation_id', null);
+
+    // 3. Explicit UUID -> key present with UUID
+    await manager.createConversation(agent, {
+      displayParentConversationId: displayUuid,
+    });
+    expect(bodies[2]).toHaveProperty('display_parent_conversation_id', displayUuid);
+
+    // 4. RemoteConversation constructor vs start() override (null overrides UUID)
+    const workspace = new RemoteWorkspace({ host, workingDir: '/workspace' });
+    await new RemoteConversation(agent, workspace, {
+      displayParentConversationId: displayUuid,
+    }).start({ displayParentConversationId: null });
+    expect(bodies[3]).toHaveProperty('display_parent_conversation_id', null);
+
+    // 5. ACP creation preserves undefined vs null vs UUID
+    await manager.acp.createConversation({ kind: 'ACPAgent' });
+    expect(Object.prototype.hasOwnProperty.call(bodies[4], 'display_parent_conversation_id')).toBe(
+      false
+    );
+    await manager.acp.createConversation(
+      { kind: 'ACPAgent' },
+      { displayParentConversationId: null }
+    );
+    expect(bodies[5]).toHaveProperty('display_parent_conversation_id', null);
+    await manager.acp.createConversation(
+      { kind: 'ACPAgent' },
+      { displayParentConversationId: displayUuid }
+    );
+    expect(bodies[6]).toHaveProperty('display_parent_conversation_id', displayUuid);
+  });
 });

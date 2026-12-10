@@ -915,9 +915,12 @@ async def update_conversation(
     Tags that would make a conversation a member answer 422: only a project's
     coordinator starts its conversations.
     """
-    updated = await conversation_service.projects.update_conversation_from_client(
-        conversation_id, request
-    )
+    try:
+        updated = await conversation_service.projects.update_conversation_from_client(
+            conversation_id, request
+        )
+    except InvalidParentConversation as e:
+        raise Unprocessable(str(e)) from e
     if not updated:
         raise NotFound()
     return Success()

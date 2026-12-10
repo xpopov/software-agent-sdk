@@ -45,6 +45,7 @@ from openhands.agent_server.models import (
     ConversationRuntimeInfo,
     ConversationRuntimeStatus,
     StartConversationRequest,
+    UpdateConversationRequest,
     UpdateSecretsRequest,
 )
 from openhands.agent_server.persistence import PersistedSettings, run_store
@@ -186,13 +187,79 @@ async def start_conversation(
         raise Invalid("Invalid JSON body") from exc
     if not isinstance(body, dict):
         raise Unprocessable("Expected a JSON object")
+    has_dp_field = "display_parent_conversation_id" in body
+    raw_dp_id = body.get("display_parent_conversation_id")
+    raw_parent_id = body.get("parent_conversation_id")
+    raw_conv_id = body.get("conversation_id")
+    parsed_conv_id: UUID | None = None
+    if raw_conv_id is not None:
+        try:
+            parsed_conv_id = UUID(str(raw_conv_id))
+        except (TypeError, ValueError) as exc:
+            raise Invalid("Invalid conversation_id") from exc
+    if has_dp_field:
+        if raw_dp_id is None:
+            requested_dp_id: UUID | None = None
+        else:
+            try:
+                requested_dp_id = UUID(str(raw_dp_id))
+            except (TypeError, ValueError) as exc:
+                raise Unprocessable("Invalid display_parent_conversation_id") from exc
+
+    elif raw_parent_id is not None:
+        try:
+            requested_dp_id = UUID(str(raw_parent_id))
+        except (TypeError, ValueError):
+            requested_dp_id = None
+    else:
+        requested_dp_id = None
+
+    forward_body = body
+    if has_dp_field:
+        forward_body = dict(body)
+        forward_body.pop("display_parent_conversation_id", None)
+
+    registry = get_registry(conversation_registry)
+    try:
+        already_exists = (
+            parsed_conv_id is not None
+            and registry.conversation_dir(parsed_conv_id)
+            .joinpath("meta.json")
+            .is_file()
+        )
+    except ValueError as exc:
+        raise Unprocessable(str(exc)) from exc
+    if has_dp_field and requested_dp_id is not None and not already_exists:
+        conversation_service.validate_display_parent_target(
+            parsed_conv_id or uuid4(), requested_dp_id, is_update=False
+        )
     status_code, content, conversation_id = await start_docker_conversation(
-        body,
-        get_registry(conversation_registry),
+        forward_body,
+        registry,
         include_skills=include_skills,
     )
     if status_code < 400:
-        await conversation_service.refresh_persisted_conversation(conversation_id)
+        if already_exists:
+            await conversation_service.refresh_persisted_conversation(conversation_id)
+            rec = conversation_service._conversation_records.get(conversation_id)
+            if isinstance(content, dict):
+                if rec is not None and rec.has_display_parent:
+                    content["display_parent_conversation_id"] = (
+                        str(rec.display_parent_conversation_id)
+                        if rec.display_parent_conversation_id is not None
+                        else None
+                    )
+                else:
+                    content.pop("display_parent_conversation_id", None)
+        else:
+            await conversation_service.set_docker_display_parent(
+                conversation_id, requested_dp_id, bump_updated_at=False
+            )
+            await conversation_service.refresh_persisted_conversation(conversation_id)
+            if isinstance(content, dict):
+                content["display_parent_conversation_id"] = (
+                    str(requested_dp_id) if requested_dp_id is not None else None
+                )
     return JSONResponse(content=content, status_code=status_code)
 
 
@@ -450,7 +517,7 @@ async def proxy_conversation_root(
     request: Request,
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
     conversation_service: ConversationService = Depends(get_conversation_service),
-) -> StreamingResponse:
+) -> Response:
     return await proxy_conversation(
         conversation_id, "", request, conversation_registry, conversation_service
     )
@@ -466,7 +533,7 @@ async def proxy_conversation(
     request: Request,
     conversation_registry: ConversationRegistry = Depends(get_conversation_registry),
     conversation_service: ConversationService = Depends(get_conversation_service),
-) -> StreamingResponse:
+) -> Response:
     if tail.split("/", 1)[0] in {
         "credential-bindings",
         "fork",
@@ -487,11 +554,85 @@ async def proxy_conversation(
         await require_feature_enabled(
             registry.stores.settings, "ask_user", "Decision cards are turned off"
         )
-    container = await _container(registry, conversation_id)
     upstream_path = _upstream_path(
         request,
         f"/api/conversations/{conversation_id}" + (f"/{tail}" if tail else ""),
     )
+    if tail.strip("/") == "" and request.method == "PATCH":
+        raw_body = await request.body()
+        try:
+            patch_req = UpdateConversationRequest.model_validate_json(raw_body)
+        except ValueError as exc:
+            raise Unprocessable("Invalid update conversation payload") from exc
+        if "display_parent_conversation_id" in patch_req.model_fields_set:
+            try:
+                has_meta = (
+                    registry.conversation_dir(conversation_id)
+                    .joinpath("meta.json")
+                    .is_file()
+                )
+            except ValueError as exc:
+                raise Unprocessable(str(exc)) from exc
+            if not has_meta:
+                raise NotFound("Conversation not found")
+            if await conversation_service.projects.is_member(conversation_id) or (
+                patch_req.tags is not None
+                and await conversation_service.projects.member_of(patch_req.tags)
+                is not None
+            ):
+                raise Unprocessable(
+                    "Cannot change display_parent_conversation_id on a project "
+                    "conversation"
+                )
+            conversation_service.validate_display_parent_target(
+                conversation_id,
+                patch_req.display_parent_conversation_id,
+                is_update=True,
+            )
+            other_fields = patch_req.model_dump(
+                mode="json",
+                exclude_unset=True,
+                exclude={"display_parent_conversation_id"},
+            )
+            if not other_fields:
+                updated = await conversation_service.set_docker_display_parent(
+                    conversation_id,
+                    patch_req.display_parent_conversation_id,
+                    bump_updated_at=True,
+                )
+                if not updated:
+                    raise NotFound("Conversation not found")
+                return JSONResponse(content={"success": True}, status_code=200)
+            container = await _container(registry, conversation_id)
+            response = await _proxy_with_session(
+                registry,
+                conversation_id,
+                container,
+                request,
+                upstream_path=upstream_path,
+                body=json.dumps(other_fields).encode(),
+            )
+            if response.status_code < 400:
+                await conversation_service.set_docker_display_parent(
+                    conversation_id,
+                    patch_req.display_parent_conversation_id,
+                    bump_updated_at=True,
+                )
+            return response
+        container = await _container(registry, conversation_id)
+        response = await _proxy_with_session(
+            registry,
+            conversation_id,
+            container,
+            request,
+            upstream_path=upstream_path,
+            body=raw_body,
+        )
+        if response.status_code < 400:
+            await conversation_service.refresh_persisted_conversation(conversation_id)
+        return response
+
+    container = await _container(registry, conversation_id)
     if tail == "secrets" and request.method == "POST":
         try:
             update = UpdateSecretsRequest.model_validate_json(await request.body())

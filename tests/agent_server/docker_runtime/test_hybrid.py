@@ -202,3 +202,70 @@ async def test_dispatch_routes_docker_sockets(config, uuid_format):
         registry, {"type": "websocket", "path": f"/sockets/events/{path_id}"}
     )
     assert seen["path"] == f"/_docker/sockets/events/{path_id}"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_routes_docker_patch_and_reads_host_catalog(config, tmp_path):
+    from openhands.agent_server.conversation_service import ConversationService
+    from openhands.agent_server.display_parent_storage import (
+        write_display_parent_sidecar,
+    )
+    from openhands.agent_server.models import StartConversationRequest
+    from openhands.sdk import LLM, Agent, LocalWorkspace
+
+    registry = HybridConversationRegistry(config, ServerStores.from_config(config))
+    docker_id = uuid4()
+    local_id = uuid4()
+    registry.provisioning.create(docker_id)
+
+    # PATCH on Docker conversation dispatches to /api/_docker/conversations/{id}
+    seen_docker = await _dispatch(
+        registry,
+        {"type": "http", "method": "PATCH", "path": f"/api/conversations/{docker_id}"},
+        body=b'{"display_parent_conversation_id": null}',
+    )
+    assert seen_docker["path"] == f"/api/_docker/conversations/{docker_id}"
+
+    # PATCH on local conversation stays on /api/conversations/{id}
+    seen_local = await _dispatch(
+        registry,
+        {"type": "http", "method": "PATCH", "path": f"/api/conversations/{local_id}"},
+        body=b'{"display_parent_conversation_id": null}',
+    )
+    assert seen_local["path"] == f"/api/conversations/{local_id}"
+
+    # GET catalog read serves host display_parent.json for Docker conversations
+    workspace_dir = tmp_path / "ws"
+    workspace_dir.mkdir()
+    parent_id = uuid4()
+    async with ConversationService(conversations_dir=config.conversations_path) as svc:
+        await svc.start_conversation(
+            StartConversationRequest(
+                conversation_id=parent_id,
+                agent=Agent(
+                    llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="t"),
+                    tools=[],
+                ),
+                workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+            )
+        )
+        await svc.start_conversation(
+            StartConversationRequest(
+                conversation_id=docker_id,
+                agent=Agent(
+                    llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="t"),
+                    tools=[],
+                ),
+                workspace=LocalWorkspace(working_dir=str(workspace_dir)),
+            )
+        )
+        write_display_parent_sidecar(
+            config.conversations_path / docker_id.hex, parent_id
+        )
+        await svc.refresh_persisted_conversation(docker_id)
+
+    app = create_app(config)
+    with TestClient(app) as client:
+        resp = client.get(f"/api/conversations/{docker_id}")
+        assert resp.status_code == 200
+        assert resp.json()["display_parent_conversation_id"] == str(parent_id)
