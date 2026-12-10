@@ -2490,6 +2490,82 @@ describe('Auxiliary API clients', () => {
     }
   });
 
+  it('updateConversation preserves undefined vs null vs UUID for display_parent_conversation_id', async () => {
+    const displayUuid = '33333333-3333-4333-8333-333333333333';
+    const jsonResponse = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    for (const client of [
+      new ConversationManager({ host: 'http://example.com' }),
+      new ConversationClient({ host: 'http://example.com' }),
+    ]) {
+      // Omitted: key must not appear in PATCH body, and legacy GET without key stays undefined
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ success: true }))
+        .mockResolvedValueOnce(
+          jsonResponse({ id: 'c1', execution_status: 'idle' })
+        ) as typeof fetch;
+      const omittedRes = await client.updateConversation('c1', { title: 'Keep' });
+      expect(
+        Object.prototype.hasOwnProperty.call(omittedRes, 'display_parent_conversation_id')
+      ).toBe(false);
+      expect(omittedRes.display_parent_conversation_id).toBeUndefined();
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        'http://example.com/api/conversations/c1',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ title: 'Keep' }) })
+      );
+
+      // Explicit null: key must be serialized as null and preserved on GET
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ success: true }))
+        .mockResolvedValueOnce(
+          jsonResponse({ id: 'c1', execution_status: 'idle', display_parent_conversation_id: null })
+        ) as typeof fetch;
+      const clearedRes = await client.updateConversation('c1', {
+        display_parent_conversation_id: null,
+      });
+      expect(clearedRes.display_parent_conversation_id).toBeNull();
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        'http://example.com/api/conversations/c1',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ display_parent_conversation_id: null }),
+        })
+      );
+
+      // Explicit UUID: key must be serialized as UUID and preserved on GET
+      global.fetch = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ success: true }))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: 'c1',
+            execution_status: 'idle',
+            display_parent_conversation_id: displayUuid,
+          })
+        ) as typeof fetch;
+      const setRes = await client.updateConversation('c1', {
+        display_parent_conversation_id: displayUuid,
+      });
+      expect(setRes.display_parent_conversation_id).toBe(displayUuid);
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        'http://example.com/api/conversations/c1',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ display_parent_conversation_id: displayUuid }),
+        })
+      );
+    }
+  });
+
   it('SettingsClient lists and switches experimental features', async () => {
     const feature = {
       key: 'qa_feature',

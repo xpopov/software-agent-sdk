@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -936,3 +937,312 @@ def test_features_follow_the_host_switch_before_reaching_the_runtime(
     else:
         assert response.status_code == 409
         assert forwarded == []
+
+
+def _make_docker_app_with_real_service(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    config = Config(
+        static_files_path=None,
+        conversation_runtime="docker",
+        conversations_path=tmp_path / "conversations",
+        workspace_path=tmp_path / "workspaces",
+        secret_key=SecretStr("outer-key"),
+    )
+    return create_app(config), config
+
+
+def _seed_persisted_conversation(
+    conversations_dir: Path, conv_id, *, tags=None, title=None
+):
+    from openhands.agent_server.models import StoredConversation
+    from openhands.agent_server.utils import utc_now
+    from openhands.sdk import LLM, Agent, LocalWorkspace
+    from openhands.sdk.conversation.state import (
+        ConversationExecutionStatus,
+        ConversationState,
+    )
+
+    conv_dir = conversations_dir / conv_id.hex
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    ws = LocalWorkspace(working_dir=str(conversations_dir.parent / "workspaces"))
+    ws_path = Path(ws.working_dir)
+    ws_path.mkdir(parents=True, exist_ok=True)
+    now = utc_now()
+    stored = StoredConversation(
+        id=conv_id,
+        workspace=ws,
+        tags=tags or {},
+        title=title,
+        created_at=now,
+        updated_at=now,
+    )
+    (conv_dir / "meta.json").write_text(stored.model_dump_json())
+    state = ConversationState(
+        id=conv_id,
+        agent=Agent(
+            llm=LLM(model="gpt-4o", api_key=SecretStr("k"), usage_id="t"), tools=[]
+        ),
+        workspace=ws,
+        execution_status=ConversationExecutionStatus.IDLE,
+    )
+    (conv_dir / "base_state.json").write_text(
+        state.model_dump_json(exclude={"events", "secret_registry"})
+    )
+
+
+def test_docker_post_display_parent_tristate_and_reuse(tmp_path, monkeypatch):
+    from openhands.agent_server.display_parent_storage import (
+        read_display_parent_sidecar,
+        write_display_parent_sidecar,
+    )
+
+    app, config = _make_docker_app_with_real_service(tmp_path, monkeypatch)
+    registry = server_context_of(app).conversation_registry
+    assert isinstance(registry, DockerConversationRegistry)
+
+    parent_id = uuid4()
+    _seed_persisted_conversation(config.conversations_path, parent_id)
+
+    forwarded_bodies: list[dict] = []
+
+    async def get_or_create(_conversation_id):
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def fake_post(self, url, **kwargs):
+        payload = kwargs["json"] if "json" in kwargs else json.loads(kwargs["content"])
+        forwarded_bodies.append(payload)
+        cid = payload["conversation_id"]
+        _seed_persisted_conversation(
+            config.conversations_path,
+            uuid4() if not cid else __import__("uuid").UUID(cid),
+        )
+        return httpx.Response(
+            201,
+            json={
+                "id": cid,
+                "parent_conversation_id": payload.get("parent_conversation_id"),
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(registry, "get_or_create", get_or_create)
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    with TestClient(app) as client:
+        # 1. Explicit UUID -> strips display_parent_conversation_id, writes sidecar
+        c_uuid = uuid4()
+        r1 = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(c_uuid),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+                "display_parent_conversation_id": str(parent_id),
+            },
+        )
+        assert r1.status_code == 201
+        assert "display_parent_conversation_id" not in forwarded_bodies[-1]
+        assert r1.json()["display_parent_conversation_id"] == str(parent_id)
+        assert (
+            read_display_parent_sidecar(
+                config.conversations_path / c_uuid.hex
+            ).display_parent_conversation_id
+            == parent_id
+        )
+
+        # 2. Explicit null overrides parent_conversation_id -> writes null sidecar
+        c_null = uuid4()
+        r2 = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(c_null),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+                "parent_conversation_id": str(parent_id),
+                "display_parent_conversation_id": None,
+            },
+        )
+        assert r2.status_code == 201
+        assert "display_parent_conversation_id" not in forwarded_bodies[-1]
+        assert r2.json()["display_parent_conversation_id"] is None
+        s2 = read_display_parent_sidecar(config.conversations_path / c_null.hex)
+        assert s2.present is True and s2.display_parent_conversation_id is None
+
+        # 3. Omitted with parent_conversation_id -> materializes parent_conversation_id
+        c_omit_with_parent = uuid4()
+        r3 = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(c_omit_with_parent),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+                "parent_conversation_id": str(parent_id),
+            },
+        )
+        assert r3.status_code == 201
+        assert r3.json()["display_parent_conversation_id"] == str(parent_id)
+        assert (
+            read_display_parent_sidecar(
+                config.conversations_path / c_omit_with_parent.hex
+            ).display_parent_conversation_id
+            == parent_id
+        )
+
+        # 4. Omitted without parent_conversation_id -> materializes null
+        c_omit_no_parent = uuid4()
+        r4 = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(c_omit_no_parent),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+            },
+        )
+        assert r4.status_code == 201
+        assert r4.json()["display_parent_conversation_id"] is None
+        s4 = read_display_parent_sidecar(
+            config.conversations_path / c_omit_no_parent.hex
+        )
+        assert s4.present is True and s4.display_parent_conversation_id is None
+
+        # 5. Reuse preserves existing patched sidecar (e.g. cleared to None)
+        write_display_parent_sidecar(config.conversations_path / c_uuid.hex, None)
+        r5 = client.post(
+            "/api/conversations",
+            json={
+                "conversation_id": str(c_uuid),
+                "agent": {"kind": "Agent", "llm": {"model": "test"}},
+                "display_parent_conversation_id": str(parent_id),
+            },
+        )
+        assert r5.status_code == 201
+        assert r5.json()["display_parent_conversation_id"] is None
+        s5 = read_display_parent_sidecar(config.conversations_path / c_uuid.hex)
+        assert s5.present is True and s5.display_parent_conversation_id is None
+
+
+@pytest.mark.projects_on
+def test_docker_patch_display_parent_isolated_combined_and_prechecks(
+    tmp_path, monkeypatch
+):
+    from openhands.agent_server.display_parent_storage import (
+        read_display_parent_sidecar,
+    )
+    from openhands.agent_server.persistence import PersistedProjects, ProjectItem
+
+    app, config = _make_docker_app_with_real_service(tmp_path, monkeypatch)
+    stores = ServerStores.from_config(config)
+    project = ProjectItem(name="Proj")
+    stores.projects.save(PersistedProjects(projects=[project]))
+
+    a = uuid4()
+    b = uuid4()
+    member = uuid4()
+    _seed_persisted_conversation(config.conversations_path, a)
+    _seed_persisted_conversation(config.conversations_path, b)
+    _seed_persisted_conversation(
+        config.conversations_path, member, tags={"project": project.id.hex}
+    )
+
+    container_calls: list[tuple] = []
+    proxy_calls: list[dict] = []
+    proxy_status = {"code": 200}
+
+    async def container(_registry, cid):
+        container_calls.append((cid,))
+        return SimpleNamespace(host="http://inner", api_key="inner-key")
+
+    async def proxy(_registry, cid, _container, _request, **kwargs):
+        proxy_calls.append({"cid": cid, **kwargs})
+        return Response(status_code=proxy_status["code"])
+
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.routers._container", container
+    )
+    monkeypatch.setattr(
+        "openhands.agent_server.docker_runtime.routers._proxy_with_session", proxy
+    )
+
+    with TestClient(app) as client:
+        # 1. display_parent-only PATCH must NOT wake/call _container
+        r1 = client.patch(
+            f"/api/conversations/{b}",
+            json={"display_parent_conversation_id": str(a)},
+        )
+        assert r1.status_code == 200
+        assert container_calls == []
+        assert proxy_calls == []
+        assert (
+            read_display_parent_sidecar(
+                config.conversations_path / b.hex
+            ).display_parent_conversation_id
+            == a
+        )
+        assert client.get(f"/api/conversations/{b}").json()[
+            "display_parent_conversation_id"
+        ] == str(a)
+
+        # 2. Pre-checks (404/409/422) run before _container
+        assert (
+            client.patch(
+                f"/api/conversations/{uuid4()}",
+                json={"title": "X", "display_parent_conversation_id": str(a)},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.patch(
+                f"/api/conversations/{b}",
+                json={"title": "X", "display_parent_conversation_id": str(uuid4())},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.patch(
+                f"/api/conversations/{a}",
+                json={"title": "X", "display_parent_conversation_id": str(a)},
+            ).status_code
+            == 409
+        )
+        assert (
+            client.patch(
+                f"/api/conversations/{a}",
+                json={"title": "X", "display_parent_conversation_id": str(b)},
+            ).status_code
+            == 409
+        )
+        assert (
+            client.patch(
+                f"/api/conversations/{member}",
+                json={"title": "X", "display_parent_conversation_id": str(a)},
+            ).status_code
+            == 422
+        )
+        assert container_calls == []
+        assert proxy_calls == []
+
+        # 3. Combined PATCH with non-2xx container response does NOT update sidecar
+        proxy_status["code"] = 500
+        r_fail = client.patch(
+            f"/api/conversations/{b}",
+            json={"title": "ShouldFail", "display_parent_conversation_id": None},
+        )
+        assert r_fail.status_code == 500
+        assert len(container_calls) == 1
+        assert len(proxy_calls) == 1
+        assert json.loads(proxy_calls[-1]["body"]) == {"title": "ShouldFail"}
+        assert (
+            read_display_parent_sidecar(
+                config.conversations_path / b.hex
+            ).display_parent_conversation_id
+            == a
+        )
+
+        # 4. Combined PATCH with 2xx forwards remaining fields and updates sidecar
+        proxy_status["code"] = 200
+        r_ok = client.patch(
+            f"/api/conversations/{b}",
+            json={"title": "Updated", "display_parent_conversation_id": None},
+        )
+        assert r_ok.status_code == 200
+        assert json.loads(proxy_calls[-1]["body"]) == {"title": "Updated"}
+        sidecar = read_display_parent_sidecar(config.conversations_path / b.hex)
+        assert (
+            sidecar.present is True and sidecar.display_parent_conversation_id is None
+        )

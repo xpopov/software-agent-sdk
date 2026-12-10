@@ -126,6 +126,7 @@ def test_server_info_reports_credential_binding_probe(client):
         "conversation_model_router_routes_v1",
         "conversation_configuration_additions_v1",
         "conversation_mcp_install_v1",
+        "display_parent_conversation_id_v1",
     } <= set(payload["capabilities"])
     assert payload["conversation_runtime"] == "local"
 
@@ -193,3 +194,20 @@ def test_server_info_advertises_tool_catalog_and_draft_materialize(client):
     capabilities = client.get("/server_info").json()["capabilities"]
     assert "tool_catalog_v1" in capabilities
     assert "agent_profile_draft_materialize_v1" in capabilities
+
+
+def test_server_info_always_advertises_display_parent_capability(tmp_path, monkeypatch):
+    monkeypatch.setenv("OH_PERSISTENCE_DIR", str(tmp_path / "persistence"))
+    for runtime in ("local", "docker"):
+        app = create_app(
+            Config(
+                static_files_path=None,
+                conversation_runtime=runtime,
+                conversations_path=tmp_path / f"conversations_{runtime}",
+                workspace_path=tmp_path / f"workspaces_{runtime}",
+                secret_key=SecretStr("test-key"),
+            )
+        )
+        with TestClient(app) as client:
+            payload = client.get("/server_info").json()
+            assert "display_parent_conversation_id_v1" in payload["capabilities"]

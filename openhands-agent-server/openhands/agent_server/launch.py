@@ -250,10 +250,12 @@ def forward_to_runtime(
         update={"secrets": materialize_secrets(scoped), "secrets_encrypted": True}
     )
     sources = {"agent", "agent_settings", "agent_profile_id"}
+    exclude = set(sources) if source is not None else {"agent", "agent_settings"}
+    exclude.add("display_parent_conversation_id")
     payload = forwarded.model_dump(
         mode="json",
         context=cipher_context(cipher),
-        exclude=sources if source is not None else {"agent", "agent_settings"},
+        exclude=exclude,
     )
     if source is None:
         return payload

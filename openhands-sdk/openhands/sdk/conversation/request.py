@@ -266,6 +266,14 @@ class ConversationConfig(BaseModel):
             "parent must already exist and share this conversation's workspace."
         ),
     )
+    display_parent_conversation_id: UUID | None = Field(
+        default=None,
+        description=(
+            "Optional ID of the conversation this one is grouped beneath for "
+            "display. Omit on create to materialize `parent_conversation_id`; "
+            "send null for top-level display."
+        ),
+    )
     confirmation_policy: ConfirmationPolicyBase = Field(
         default=NeverConfirm(),
         description="Controls when the conversation will prompt the user before "

@@ -4828,6 +4828,12 @@ export type ConversationInfo = {
    * Model the agent is actually using for this session. For ACP agents, this is lifted off ``ACPAgent.current_model_id`` (populated from the ``models.currentModelId`` field on the ACP session response, or from ``acp_model`` when the caller forced an override). May be an opaque alias (e.g. claude-agent-acp's ``"default"``); match it against ``available_models`` to get a display label. ``None`` for older ACP servers that don't surface the field, or while the agent is still initializing. Native OpenHands agents leave this ``None`` — consumers should read ``agent.llm.model`` for those.
    */
   current_model_id?: string | null;
+  /**
+   * Display Parent Conversation Id
+   *
+   * ID of the conversation this one is grouped beneath for display. ``None`` for top-level display. Legacy stored records without this field fall back to ``parent_conversation_id``.
+   */
+  display_parent_conversation_id?: string | null;
   execution_status?: ConversationExecutionStatus;
   /**
    * Forked From Conversation Id
@@ -14682,6 +14688,12 @@ export type StartConversationRequest = {
    */
   conversation_runtime?: 'local' | 'docker' | null;
   /**
+   * Display Parent Conversation Id
+   *
+   * Optional ID of the conversation this one is grouped beneath for display. Omit on create to materialize `parent_conversation_id`; send null for top-level display.
+   */
+  display_parent_conversation_id?: string | null;
+  /**
    * Optional hook configuration for this conversation. Hooks are shell scripts that run at key lifecycle events (PreToolUse, PostToolUse, UserPromptSubmit, Stop, etc.). If both hook_config and plugins are provided, they are merged with explicit hooks running before plugin hooks.
    */
   hook_config?: HookConfig | null;
@@ -16750,6 +16762,12 @@ export type UpdateCanvasExtensionStateResponse = {
  * Payload to update conversation metadata.
  */
 export type UpdateConversationRequest = {
+  /**
+   * Display Parent Conversation Id
+   *
+   * New display parent conversation ID. Omit to leave unchanged; send `null` to display at top level.
+   */
+  display_parent_conversation_id?: string | null;
   /**
    * Max Budget Per Run
    *
@@ -19903,6 +19921,12 @@ export type ConversationInfoWritable = {
    * Model the agent is actually using for this session. For ACP agents, this is lifted off ``ACPAgent.current_model_id`` (populated from the ``models.currentModelId`` field on the ACP session response, or from ``acp_model`` when the caller forced an override). May be an opaque alias (e.g. claude-agent-acp's ``"default"``); match it against ``available_models`` to get a display label. ``None`` for older ACP servers that don't surface the field, or while the agent is still initializing. Native OpenHands agents leave this ``None`` — consumers should read ``agent.llm.model`` for those.
    */
   current_model_id?: string | null;
+  /**
+   * Display Parent Conversation Id
+   *
+   * ID of the conversation this one is grouped beneath for display. ``None`` for top-level display. Legacy stored records without this field fall back to ``parent_conversation_id``.
+   */
+  display_parent_conversation_id?: string | null;
   execution_status?: ConversationExecutionStatus;
   /**
    * Forked From Conversation Id
@@ -23022,6 +23046,12 @@ export type StartConversationRequestWritable = {
    * Runtime that executes this conversation. Unset uses the server's configured `conversation_runtime`; another value is only accepted when the server lists it in `available_conversation_runtimes`.
    */
   conversation_runtime?: 'local' | 'docker' | null;
+  /**
+   * Display Parent Conversation Id
+   *
+   * Optional ID of the conversation this one is grouped beneath for display. Omit on create to materialize `parent_conversation_id`; send null for top-level display.
+   */
+  display_parent_conversation_id?: string | null;
   /**
    * Optional hook configuration for this conversation. Hooks are shell scripts that run at key lifecycle events (PreToolUse, PostToolUse, UserPromptSubmit, Stop, etc.). If both hook_config and plugins are provided, they are merged with explicit hooks running before plugin hooks.
    */

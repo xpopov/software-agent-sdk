@@ -6,7 +6,14 @@ from enum import Enum, StrEnum
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
@@ -281,6 +288,38 @@ class _ConversationInfoBase(BaseModel):
             "conversations."
         ),
     )
+    display_parent_conversation_id: UUID | None = Field(
+        default=None,
+        description=(
+            "ID of the conversation this one is grouped beneath for display. "
+            "``None`` for top-level display. Legacy stored records without this "
+            "field fall back to ``parent_conversation_id``."
+        ),
+    )
+    _has_display_parent: bool = PrivateAttr(default=False)
+
+    def model_copy(self, *, update=None, deep: bool = False):  # type: ignore[override]
+        copied = super().model_copy(update=update, deep=deep)
+        has_dp = self._has_display_parent or (
+            "display_parent_conversation_id" in self.model_fields_set
+        )
+        if update and "display_parent_conversation_id" in update:
+            has_dp = True
+        copied._has_display_parent = has_dp
+        return copied
+
+    @model_serializer(mode="wrap")
+    def _serialize_display_parent_tristate(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data = handler(self)
+        has_field = self._has_display_parent or (
+            "display_parent_conversation_id" in self.model_fields_set
+        )
+        if not has_field:
+            data.pop("display_parent_conversation_id", None)
+        return data
+
     sub_conversation_ids: list[UUID] = Field(
         default_factory=list,
         description=(
@@ -625,6 +664,13 @@ class UpdateConversationRequest(BaseModel):
             "Key-value tags to set on the conversation. Keys must be lowercase "
             "alphanumeric. Values are arbitrary strings up to 256 characters. "
             "Replaces all existing tags when provided."
+        ),
+    )
+    display_parent_conversation_id: UUID | None = Field(
+        default=None,
+        description=(
+            "New display parent conversation ID. Omit to leave unchanged; "
+            "send `null` to display at top level."
         ),
     )
     max_budget_per_run: float | None = Field(

@@ -24,6 +24,10 @@ from openhands.agent_server.conversation_lease import (
     ConversationLease,
     ConversationLeaseHeldError,
 )
+from openhands.agent_server.display_parent_storage import (
+    read_display_parent_sidecar,
+    write_display_parent_sidecar,
+)
 from openhands.agent_server.event_service import (
     LEASE_RENEW_INTERVAL_SECONDS,
     EventService,
@@ -110,6 +114,7 @@ from openhands.sdk.credential import (
     CredentialBindingError,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict, NotFound
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
@@ -351,10 +356,33 @@ def _same_workspace(a: LocalWorkspace, b: LocalWorkspace) -> bool:
     return Path(a.working_dir).resolve() == Path(b.working_dir).resolve()
 
 
+def _effective_updated_at(
+    stored_updated_at: datetime,
+    display_parent_updated_at: datetime | None,
+) -> datetime:
+    if display_parent_updated_at is None:
+        return stored_updated_at
+    s = (
+        stored_updated_at
+        if stored_updated_at.tzinfo is not None
+        else stored_updated_at.replace(tzinfo=UTC)
+    )
+    d = (
+        display_parent_updated_at
+        if display_parent_updated_at.tzinfo is not None
+        else display_parent_updated_at.replace(tzinfo=UTC)
+    )
+    return d if d > s else stored_updated_at
+
+
 def _compose_conversation_info(
     stored: StoredConversation,
     state: ConversationState,
     sub_conversation_ids: list[UUID] | None = None,
+    *,
+    has_display_parent: bool = False,
+    display_parent_conversation_id: UUID | None = None,
+    display_parent_updated_at: datetime | None = None,
 ) -> ConversationInfo:
     # Use mode='json' so SecretStr in nested structures (e.g. LookupSecret.headers,
     # agent.agent_context.secrets) serialize to strings. Without it, validation
@@ -430,12 +458,15 @@ def _compose_conversation_info(
     # set the state's tags, which a run can hold for a whole LLM step. Rows
     # composed meanwhile (from ``base_state.json``) must show the new tags.
     state_fields["tags"] = dict(stored.tags)
-    return ConversationInfo(
+    extra_fields: dict[str, Any] = {}
+    if has_display_parent:
+        extra_fields["display_parent_conversation_id"] = display_parent_conversation_id
+    info = ConversationInfo(
         **state_fields,
         title=stored.title,
         metrics=stored.metrics,
         created_at=stored.created_at,
-        updated_at=stored.updated_at,
+        updated_at=_effective_updated_at(stored.updated_at, display_parent_updated_at),
         forked_from_conversation_id=stored.forked_from_conversation_id,
         forked_from_event_id=stored.forked_from_event_id,
         parent_conversation_id=stored.parent_conversation_id,
@@ -448,22 +479,67 @@ def _compose_conversation_info(
         client_tools=stored.client_tools,
         tool_module_qualnames=dict(stored.tool_module_qualnames),
         launched_agent_profile=stored.launched_agent_profile,
+        **extra_fields,
     )
+    info._has_display_parent = has_display_parent
+    return info
+
+def _apply_display_parent(
+    info: ConversationInfo,
+    *,
+    has_display_parent: bool = False,
+    display_parent_conversation_id: UUID | None = None,
+    display_parent_updated_at: datetime | None = None,
+) -> ConversationInfo:
+    if not has_display_parent and display_parent_updated_at is None:
+        return info
+    updates: dict[str, Any] = {}
+    if has_display_parent:
+        updates["display_parent_conversation_id"] = display_parent_conversation_id
+    if display_parent_updated_at is not None:
+        updates["updated_at"] = _effective_updated_at(
+            info.updated_at, display_parent_updated_at
+        )
+    updated = info.model_copy(update=updates)
+    updated._has_display_parent = has_display_parent
+    return updated
 
 
 def _compose_conversation_info_sync(
     stored: StoredConversation,
     state: ConversationState,
     sub_conversation_ids: list[UUID] | None = None,
+    *,
+    has_display_parent: bool = False,
+    display_parent_conversation_id: UUID | None = None,
+    display_parent_updated_at: datetime | None = None,
 ) -> ConversationInfo:
     with state:
-        return _compose_conversation_info(stored, state, sub_conversation_ids)
+        return _compose_conversation_info(
+            stored,
+            state,
+            sub_conversation_ids,
+            has_display_parent=has_display_parent,
+            display_parent_conversation_id=display_parent_conversation_id,
+            display_parent_updated_at=display_parent_updated_at,
+        )
 
 
 def _compose_webhook_conversation_info(
-    stored: StoredConversation, state: ConversationState
+    stored: StoredConversation,
+    state: ConversationState,
+    *,
+    has_display_parent: bool = False,
+    display_parent_conversation_id: UUID | None = None,
+    display_parent_updated_at: datetime | None = None,
 ) -> ConversationInfo:
-    return _compose_conversation_info(stored, state)
+    return _compose_conversation_info(
+        stored,
+        state,
+        has_display_parent=has_display_parent,
+        display_parent_conversation_id=display_parent_conversation_id,
+        display_parent_updated_at=display_parent_updated_at,
+    )
 
 
 def _update_state_tags_sync(
@@ -475,9 +551,20 @@ def _update_state_tags_sync(
 
 
 def _compose_webhook_conversation_info_sync(
-    stored: StoredConversation, state: ConversationState
+    stored: StoredConversation,
+    state: ConversationState,
+    *,
+    has_display_parent: bool = False,
+    display_parent_conversation_id: UUID | None = None,
+    display_parent_updated_at: datetime | None = None,
 ) -> ConversationInfo:
-    return _compose_conversation_info_sync(stored, state)
+    return _compose_conversation_info_sync(
+        stored,
+        state,
+        has_display_parent=has_display_parent,
+        display_parent_conversation_id=display_parent_conversation_id,
+        display_parent_updated_at=display_parent_updated_at,
+    )
 
 
 def _register_agent_definitions(
@@ -590,6 +677,11 @@ class _ConversationRecord:
     # metadata-only updates (``meta.json``, e.g. auto-title) must also
     # invalidate it.
     stored_signature: int | None = None
+    # Display-only parent grouping loaded from ``display_parent.json``.
+    has_display_parent: bool = False
+    display_parent_conversation_id: UUID | None = None
+    display_parent_updated_at: datetime | None = None
+    cached_display_parent: tuple[bool, UUID | None, datetime | None] | None = None
 
 
 @dataclass
@@ -714,6 +806,7 @@ class ConversationService:
                 logger.warning("Unreadable conversation metadata: %s", directory_id)
                 continue
 
+            sidecar = read_display_parent_sidecar(conversation_dir)
             signature = _state_signature(base_state_path)
             execution_status = _read_execution_status_sync(base_state_path)
             records[directory_id] = _ConversationRecord(
@@ -721,6 +814,9 @@ class ConversationService:
                 execution_status=execution_status or ConversationExecutionStatus.IDLE,
                 state_signature=signature if execution_status is not None else None,
                 base_state_path=base_state_path,
+                has_display_parent=sidecar.present,
+                display_parent_conversation_id=sidecar.display_parent_conversation_id,
+                display_parent_updated_at=sidecar.updated_at,
             )
         return records, broken
 
@@ -769,6 +865,119 @@ class ConversationService:
             if parent_id is not None:
                 index.setdefault(parent_id, []).append(child_id)
         return index
+
+    def _effective_display_parent_id(self, record: _ConversationRecord) -> UUID | None:
+        if record.has_display_parent:
+            return record.display_parent_conversation_id
+        return record.stored.parent_conversation_id
+
+    def validate_display_parent_target(
+        self,
+        conversation_id: UUID,
+        target_id: UUID | None,
+        *,
+        is_update: bool = False,
+    ) -> None:
+        if target_id is None:
+            return
+        if target_id == conversation_id:
+            raise Conflict("A conversation cannot be its own display parent")
+        target_record = self._conversation_records.get(target_id)
+        if target_record is None or target_id in self._broken_metadata:
+            raise NotFound(f"Display parent conversation {target_id} not found")
+        if not is_update:
+            return
+        visited: set[UUID] = {conversation_id}
+        cursor: UUID | None = target_id
+        while cursor is not None:
+            if cursor in visited:
+                raise Conflict("Display parent assignment would create a cycle")
+            visited.add(cursor)
+            rec = self._conversation_records.get(cursor)
+            if rec is None:
+                break
+            cursor = self._effective_display_parent_id(rec)
+
+    def _compose_record_info(
+        self,
+        conversation_id: UUID,
+        stored: StoredConversation,
+        state: ConversationState,
+        *,
+        sub_conversation_ids: list[UUID] | None = None,
+        webhook: bool = False,
+    ) -> ConversationInfo:
+        record = self._conversation_records.get(conversation_id)
+        has_dp = record.has_display_parent if record is not None else False
+        dp_id = record.display_parent_conversation_id if record is not None else None
+        dp_updated = record.display_parent_updated_at if record is not None else None
+        if webhook:
+            return _compose_webhook_conversation_info(
+                stored,
+                state,
+                has_display_parent=has_dp,
+                display_parent_conversation_id=dp_id,
+                display_parent_updated_at=dp_updated,
+            )
+        return _compose_conversation_info(
+            stored,
+            state,
+            sub_conversation_ids,
+            has_display_parent=has_dp,
+            display_parent_conversation_id=dp_id,
+            display_parent_updated_at=dp_updated,
+        )
+
+    def _persist_display_parent_sync(
+        self,
+        conversation_id: UUID,
+        display_parent_conversation_id: UUID | None,
+        *,
+        updated_at: datetime | None = None,
+    ) -> bool:
+        return write_display_parent_sidecar(
+            self.conversations_dir / conversation_id.hex,
+            display_parent_conversation_id,
+            updated_at=updated_at,
+        )
+
+    async def set_docker_display_parent(
+        self,
+        conversation_id: UUID,
+        display_parent_conversation_id: UUID | None,
+        *,
+        bump_updated_at: bool = False,
+    ) -> bool:
+        """Persist ``display_parent.json`` on the host for a Docker conversation."""
+        self.ensure_active()
+        async with self._conversation_lifecycle(conversation_id):
+            record = self._conversation_records.get(conversation_id)
+            effective_updated_at: datetime | None = (
+                record.display_parent_updated_at if record is not None else None
+            )
+            if bump_updated_at:
+                prev_set = record.has_display_parent if record is not None else False
+                prev_val = (
+                    record.display_parent_conversation_id
+                    if prev_set and record is not None
+                    else (
+                        record.stored.parent_conversation_id
+                        if record is not None
+                        else None
+                    )
+                )
+                if not prev_set or prev_val != display_parent_conversation_id:
+                    effective_updated_at = utc_now()
+            wrote = await asyncio.to_thread(
+                self._persist_display_parent_sync,
+                conversation_id,
+                display_parent_conversation_id,
+                updated_at=effective_updated_at,
+            )
+            if not wrote:
+                return False
+        await self.refresh_persisted_conversation(conversation_id)
+        return True
 
     def _children_of(self, conversation_id: UUID) -> list[UUID]:
         return [
@@ -958,7 +1167,16 @@ class ConversationService:
             # case, so retain the live-state fallback.
             state = await event_service.get_state()
             conversation_info = await asyncio.to_thread(
-                _compose_conversation_info_sync, event_service.stored, state, children
+                _compose_conversation_info_sync,
+                event_service.stored,
+                state,
+                children,
+            )
+            conversation_info = _apply_display_parent(
+                conversation_info,
+                has_display_parent=record.has_display_parent,
+                display_parent_conversation_id=record.display_parent_conversation_id,
+                display_parent_updated_at=record.display_parent_updated_at,
             )
             # status-write: index mirror
             record.execution_status = conversation_info.execution_status
@@ -971,11 +1189,17 @@ class ConversationService:
         # only when the live refresh actually ran — keeps the hot persisted-row
         # sidebar path free of a per-request dump+hash.
         stored_signature = _stored_metadata_signature(record.stored) if live else None
+        display_parent_signature = (
+            record.has_display_parent,
+            record.display_parent_conversation_id,
+            record.display_parent_updated_at,
+        )
         cached = record.cached_info
         if (
             cached is not None
             and signature == record.state_signature
             and (not live or stored_signature == record.stored_signature)
+            and display_parent_signature == record.cached_display_parent
         ):
             # Parent/child relationships are catalog-derived and can change
             # without touching this conversation's base_state.json.
@@ -992,8 +1216,15 @@ class ConversationService:
         conversation_info = await asyncio.to_thread(
             _compose_conversation_info, record.stored, state, children
         )
+        conversation_info = _apply_display_parent(
+            conversation_info,
+            has_display_parent=record.has_display_parent,
+            display_parent_conversation_id=record.display_parent_conversation_id,
+            display_parent_updated_at=record.display_parent_updated_at,
+        )
         record.state_signature = signature
         record.stored_signature = stored_signature
+        record.cached_display_parent = display_parent_signature
         record.cached_info = conversation_info
         # status-write: index mirror
         record.execution_status = conversation_info.execution_status
@@ -1102,8 +1333,20 @@ class ConversationService:
                 self._conversation_records.pop(conversation_id, None)
                 return
             existing = self._conversation_records.setdefault(conversation_id, record)
-            if existing.stored != record.stored:
+            if (
+                existing.stored != record.stored
+                or existing.has_display_parent != record.has_display_parent
+                or existing.display_parent_conversation_id
+                != record.display_parent_conversation_id
+                or existing.display_parent_updated_at
+                != record.display_parent_updated_at
+            ):
                 existing.stored = record.stored
+                existing.has_display_parent = record.has_display_parent
+                existing.display_parent_conversation_id = (
+                    record.display_parent_conversation_id
+                )
+                existing.display_parent_updated_at = record.display_parent_updated_at
                 existing.cached_info = None
 
     async def _reconcile_active_records(self) -> None:
@@ -1115,9 +1358,16 @@ class ConversationService:
             if conversation_id in self._conversation_records:
                 continue
             state = await event_service.get_state()
+            sidecar = await asyncio.to_thread(
+                read_display_parent_sidecar,
+                self.conversations_dir / conversation_id.hex,
+            )
             self._conversation_records[conversation_id] = _ConversationRecord(
                 stored=event_service.stored,
                 execution_status=state.execution_status,
+                has_display_parent=sidecar.present,
+                display_parent_conversation_id=sidecar.display_parent_conversation_id,
+                display_parent_updated_at=sidecar.updated_at,
             )
 
     def _prepare_persisted_runtime(self, stored: StoredConversation) -> None:
@@ -1252,13 +1502,25 @@ class ConversationService:
             if event_service is None:
                 return None
             state = await event_service.get_state()
+            sidecar = await asyncio.to_thread(
+                read_display_parent_sidecar,
+                self.conversations_dir / conversation_id.hex,
+            )
             record = _ConversationRecord(
                 stored=event_service.stored,
                 execution_status=state.execution_status,
+                has_display_parent=sidecar.present,
+                display_parent_conversation_id=sidecar.display_parent_conversation_id,
+                display_parent_updated_at=sidecar.updated_at,
             )
             self._conversation_records[conversation_id] = record
             return _compose_conversation_info(
-                event_service.stored, state, self._children_of(conversation_id)
+                event_service.stored,
+                state,
+                self._children_of(conversation_id),
+                has_display_parent=record.has_display_parent,
+                display_parent_conversation_id=record.display_parent_conversation_id,
+                display_parent_updated_at=record.display_parent_updated_at,
             )
         item = await self._catalog_item(conversation_id, record)
         return item if isinstance(item, ConversationInfo) else None
@@ -1281,7 +1543,9 @@ class ConversationService:
             id=conversation_id,
             title=record.stored.title,
             created_at=record.stored.created_at,
-            updated_at=record.stored.updated_at,
+            updated_at=_effective_updated_at(
+                record.stored.updated_at, record.display_parent_updated_at
+            ),
             tags=record.stored.tags or {},
             reason="state",
         )
@@ -1329,10 +1593,16 @@ class ConversationService:
             item: tuple[UUID, _ConversationRecord | BrokenConversationInfo],
         ) -> datetime:
             record = item[1]
-            metadata = (
-                record.stored if isinstance(record, _ConversationRecord) else record
-            )
-            date = metadata.created_at if sort_by_created else metadata.updated_at
+            if isinstance(record, _ConversationRecord):
+                date = (
+                    record.stored.created_at
+                    if sort_by_created
+                    else _effective_updated_at(
+                        record.stored.updated_at, record.display_parent_updated_at
+                    )
+                )
+            else:
+                date = record.created_at if sort_by_created else record.updated_at
             return date if date.tzinfo is not None else date.replace(tzinfo=UTC)
 
         records.sort(
@@ -1545,15 +1815,38 @@ class ConversationService:
                     {CODEX_AUTH_SECRET_NAME: request.secrets[CODEX_AUTH_SECRET_NAME]}
                 )
             state = await existing_event_service.get_state()
+            has_dp = existing_record.has_display_parent if existing_record else False
+            dp_id = (
+                existing_record.display_parent_conversation_id
+                if existing_record
+                else None
+            )
+            dp_updated = (
+                existing_record.display_parent_updated_at if existing_record else None
+            )
+            if existing_record is None:
+                sidecar = await asyncio.to_thread(
+                    read_display_parent_sidecar,
+                    self.conversations_dir / conversation_id.hex,
+                )
+                has_dp = sidecar.present
+                dp_id = sidecar.display_parent_conversation_id
+                dp_updated = sidecar.updated_at
             self._conversation_records[conversation_id] = _ConversationRecord(
                 stored=existing_event_service.stored,
                 execution_status=state.execution_status,
+                has_display_parent=has_dp,
+                display_parent_conversation_id=dp_id,
+                display_parent_updated_at=dp_updated,
             )
             return (
                 _compose_conversation_info(
                     existing_event_service.stored,
                     state,
                     self._children_of(conversation_id),
+                    has_display_parent=has_dp,
+                    display_parent_conversation_id=dp_id,
+                    display_parent_updated_at=dp_updated,
                 ),
                 False,
             )
@@ -1596,10 +1889,11 @@ class ConversationService:
             if event_service is not None:
                 state = await event_service.get_state()
                 return (
-                    _compose_conversation_info(
+                    self._compose_record_info(
+                        conversation_id,
                         event_service.stored,
                         state,
-                        self._children_of(conversation_id),
+                        sub_conversation_ids=self._children_of(conversation_id),
                     ),
                     False,
                 )
@@ -1692,6 +1986,14 @@ class ConversationService:
                     f"Parent conversation {request.parent_conversation_id} belongs "
                     f"to a different workspace"
                 )
+
+        if "display_parent_conversation_id" in request.model_fields_set:
+            display_parent_id = request.display_parent_conversation_id
+            self.validate_display_parent_target(
+                conversation_id, display_parent_id, is_update=False
+            )
+        else:
+            display_parent_id = request.parent_conversation_id
 
         initial_message = request.initial_message
         first_message: Message | None = None
@@ -1866,6 +2168,7 @@ class ConversationService:
                 "agent_settings",
                 "agent_profile_id",
                 "agent_launch_additions",
+                "display_parent_conversation_id",
                 "max_budget_per_run",
             },
         )
@@ -1898,6 +2201,8 @@ class ConversationService:
             initial_sender=initial_sender,
             reuse_request=request,
             max_budget_per_run=request.max_budget_per_run,
+            display_parent_conversation_id=display_parent_id,
+            has_display_parent_override=True,
         )
 
     async def _launch_prepared_conversation(
@@ -1911,6 +2216,8 @@ class ConversationService:
         reuse_request: StartConversationRequest | None = None,
         max_budget_per_run: float | None = None,
         gateway_run: bool = False,
+        display_parent_conversation_id: UUID | None = None,
+        has_display_parent_override: bool = False,
     ) -> tuple[ConversationInfo, bool]:
         """Persist a prepared conversation, deliver its first message and notify.
 
@@ -1939,6 +2246,12 @@ class ConversationService:
                 )
             # New conversation: the agent is written to base_state.json (its
             # single source of truth), not to meta.json. Pass it explicitly.
+            effective_display_parent = (
+                display_parent_conversation_id
+                if has_display_parent_override
+                or display_parent_conversation_id is not None
+                else stored.parent_conversation_id
+            )
             event_service = await self._start_event_service(
                 stored,
                 is_new_conversation=True,
@@ -1946,6 +2259,17 @@ class ConversationService:
                 max_budget_per_run=max_budget_per_run,
                 gateway_run=gateway_run,
             )
+            wrote_dp = await asyncio.to_thread(
+                self._persist_display_parent_sync,
+                stored.id,
+                effective_display_parent,
+            )
+            if wrote_dp:
+                rec = self._conversation_records.get(stored.id)
+                if rec is not None:
+                    rec.has_display_parent = True
+                    rec.display_parent_conversation_id = effective_display_parent
+                    rec.cached_info = None
         try:
             if initial_message is not None:
                 await event_service.send_message(
@@ -1954,11 +2278,15 @@ class ConversationService:
                 await event_service.run(run_slot=run_slot)
 
             state = await event_service.get_state()
-            conversation_info = _compose_conversation_info(event_service.stored, state)
+            conversation_info = self._compose_record_info(
+                stored.id, event_service.stored, state
+            )
 
             # Notify conversation webhooks about the started conversation
             await self._notify_conversation_webhooks(
-                _compose_webhook_conversation_info(event_service.stored, state)
+                self._compose_record_info(
+                    stored.id, event_service.stored, state, webhook=True
+                )
             )
 
             return conversation_info, True
@@ -1973,8 +2301,8 @@ class ConversationService:
             await event_service.pause()
             # Notify conversation webhooks about the paused conversation
             state = await event_service.get_state()
-            conversation_info = _compose_webhook_conversation_info(
-                event_service.stored, state
+            conversation_info = self._compose_record_info(
+                conversation_id, event_service.stored, state, webhook=True
             )
             await self._notify_conversation_webhooks(conversation_info)
         return bool(event_service)
@@ -1990,8 +2318,8 @@ class ConversationService:
         if event_service:
             await event_service.interrupt()
             state = await event_service.get_state()
-            conversation_info = _compose_webhook_conversation_info(
-                event_service.stored, state
+            conversation_info = self._compose_record_info(
+                conversation_id, event_service.stored, state, webhook=True
             )
             await self._notify_conversation_webhooks(conversation_info)
         return bool(event_service)
@@ -2065,8 +2393,8 @@ class ConversationService:
             # Notify conversation webhooks about the stopped conversation before closing
             try:
                 state = await event_service.get_state()
-                conversation_info = _compose_webhook_conversation_info(
-                    event_service.stored, state
+                conversation_info = self._compose_record_info(
+                    conversation_id, event_service.stored, state, webhook=True
                 )
                 # status-write: webhook payload
                 conversation_info.execution_status = (
@@ -2119,15 +2447,109 @@ class ConversationService:
     async def update_conversation(
         self, conversation_id: UUID, request: UpdateConversationRequest
     ) -> bool:
-        """Update conversation metadata.
+        """Update conversation metadata."""
+        self.ensure_active()
+        budget_updated = "max_budget_per_run" in request.model_fields_set
+        display_parent_updated = (
+            "display_parent_conversation_id" in request.model_fields_set
+        )
+        other_fields_updated = (
+            request.title is not None or request.tags is not None or budget_updated
+        )
 
-        Args:
-            conversation_id: The ID of the conversation to update
-            request: Request object containing fields to update (e.g., title, tags)
+        if display_parent_updated and not other_fields_updated:
+            async with self._conversation_lifecycle(conversation_id):
+                record = self._conversation_records.get(conversation_id)
+                event_services = self._event_services
+                live_service = (
+                    event_services.get(conversation_id)
+                    if event_services is not None
+                    else None
+                )
+                if record is None and (
+                    live_service is None or not live_service.is_open()
+                ):
+                    return False
+                self.validate_display_parent_target(
+                    conversation_id,
+                    request.display_parent_conversation_id,
+                    is_update=True,
+                )
+                prev_set = record.has_display_parent if record is not None else False
+                prev_val = (
+                    record.display_parent_conversation_id
+                    if prev_set and record is not None
+                    else (
+                        record.stored.parent_conversation_id
+                        if record is not None
+                        else None
+                    )
+                )
+                sidecar_updated_at = (
+                    record.display_parent_updated_at if record is not None else None
+                )
+                if not prev_set or prev_val != request.display_parent_conversation_id:
+                    sidecar_updated_at = utc_now()
+                wrote = await asyncio.to_thread(
+                    self._persist_display_parent_sync,
+                    conversation_id,
+                    request.display_parent_conversation_id,
+                    updated_at=sidecar_updated_at,
+                )
+                if not wrote:
+                    return False
+                if record is not None:
+                    record.has_display_parent = True
+                    record.display_parent_conversation_id = (
+                        request.display_parent_conversation_id
+                    )
+                    record.display_parent_updated_at = sidecar_updated_at
+                    record.cached_info = None
+                if self._conversation_webhook_subscribers:
+                    if live_service is not None and live_service.is_open():
+                        state = await live_service.get_state()
+                        conversation_info = _apply_display_parent(
+                            await live_service.run_state_op(
+                                _compose_webhook_conversation_info_sync,
+                                live_service.stored,
+                                state,
+                            ),
+                            has_display_parent=True,
+                            display_parent_conversation_id=request.display_parent_conversation_id,
+                            display_parent_updated_at=sidecar_updated_at,
+                        )
+                        await self._notify_conversation_webhooks(conversation_info)
+                    elif record is not None:
+                        persisted_state = await asyncio.to_thread(
+                            self._load_persisted_state_sync, conversation_id
+                        )
+                        if persisted_state is not None:
+                            conversation_info = _compose_webhook_conversation_info(
+                                record.stored,
+                                persisted_state,
+                                has_display_parent=True,
+                                display_parent_conversation_id=request.display_parent_conversation_id,
+                                display_parent_updated_at=sidecar_updated_at,
+                            )
+                            await self._notify_conversation_webhooks(conversation_info)
+            logger.info(
+                "Successfully updated conversation %s (display_parent_conversation_id)",
+                conversation_id,
+            )
+            return True
 
-        Returns:
-            bool: True if the conversation was updated successfully, False if not found
-        """
+        if display_parent_updated:
+            if conversation_id not in self._conversation_records and (
+                self._event_services is None
+                or conversation_id not in self._event_services
+            ):
+                return False
+            self.validate_display_parent_target(
+                conversation_id,
+                request.display_parent_conversation_id,
+                is_update=True,
+            )
+
         event_service = await self._get_or_load_event_service(conversation_id)
         if event_service is None:
             return False
@@ -2138,31 +2560,57 @@ class ConversationService:
             update["title"] = request.title.strip()
         if request.tags is not None:
             update["tags"] = request.tags
-        # Membership, not None: an explicit null removes the budget limit.
-        budget_updated = "max_budget_per_run" in request.model_fields_set
-        # Persist first: a refused write (e.g. lost lease ownership) must leave
-        # the in-memory metadata and state untouched.
         await event_service.save_meta(event_service.stored.model_copy(update=update))
         if request.tags is not None:
-            # Keep the persisted ConversationState update under the state lock so
-            # autosave and state-change callbacks observe a consistent mutation.
             state = await event_service.run_state_op(
                 _update_state_tags_sync, state, request.tags
             )
         if budget_updated:
-            # base_state.json owns the budget; the event service is loaded
-            # above, so this writes the live state under its lock.
             await event_service.set_max_budget_per_run(request.max_budget_per_run)
         record = self._conversation_records.get(conversation_id)
         if record is not None:
             record.stored = event_service.stored
             record.cached_info = None
+        if display_parent_updated:
+            prev_set = record.has_display_parent if record is not None else False
+            prev_val = (
+                record.display_parent_conversation_id
+                if prev_set and record is not None
+                else (
+                    record.stored.parent_conversation_id if record is not None else None
+                )
+            )
+            sidecar_updated_at = (
+                record.display_parent_updated_at if record is not None else None
+            )
+            if not prev_set or prev_val != request.display_parent_conversation_id:
+                sidecar_updated_at = utc_now()
+            await asyncio.to_thread(
+                self._persist_display_parent_sync,
+                conversation_id,
+                request.display_parent_conversation_id,
+                updated_at=sidecar_updated_at,
+            )
+            if record is not None:
+                record.has_display_parent = True
+                record.display_parent_conversation_id = (
+                    request.display_parent_conversation_id
+                )
+                record.display_parent_updated_at = sidecar_updated_at
+                record.cached_info = None
 
-        # Notify conversation webhooks about the updated conversation. Compose the
-        # full-state snapshot under the state lock, but do the synchronous wait in a
-        # worker thread so metadata updates cannot block the FastAPI event loop.
-        conversation_info = await event_service.run_state_op(
-            _compose_webhook_conversation_info_sync, event_service.stored, state
+        has_dp = record.has_display_parent if record is not None else False
+        dp_id = record.display_parent_conversation_id if record is not None else None
+        dp_updated = record.display_parent_updated_at if record is not None else None
+        conversation_info = _apply_display_parent(
+            await event_service.run_state_op(
+                _compose_webhook_conversation_info_sync,
+                event_service.stored,
+                state,
+            ),
+            has_display_parent=has_dp,
+            display_parent_conversation_id=dp_id,
+            display_parent_updated_at=dp_updated,
         )
         await self._notify_conversation_webhooks(conversation_info)
 
@@ -2173,6 +2621,8 @@ class ConversationService:
             updated_fields.append("tags")
         if budget_updated:
             updated_fields.append("max_budget_per_run")
+        if display_parent_updated:
+            updated_fields.append("display_parent_conversation_id")
         logger.info(
             "Successfully updated conversation %s (%s)",
             conversation_id,
@@ -2341,19 +2791,50 @@ class ConversationService:
             if reset_metrics:
                 fork_overrides["metrics"] = None
             fork_stored = source_service.stored.model_copy(update=fork_overrides)
+            source_record = self._conversation_records.get(source_id)
+            source_has_dp = (
+                source_record.has_display_parent if source_record is not None else False
+            )
+            source_dp_id = (
+                source_record.display_parent_conversation_id
+                if source_record is not None
+                else None
+            )
+            if not source_has_dp and source_record is None:
+                source_sidecar = await asyncio.to_thread(
+                    read_display_parent_sidecar,
+                    self.conversations_dir / source_id.hex,
+                )
+                source_has_dp = source_sidecar.present
+                source_dp_id = source_sidecar.display_parent_conversation_id
             try:
                 # If the service fails to start, clean up the orphaned
                 # persistence directory so we don't leave stale state on disk.
                 fork_event_service = await self._start_event_service(
                     fork_stored, is_new_conversation=True, persisted_agent=fork_agent
                 )
+                if source_has_dp:
+                    wrote_dp = await asyncio.to_thread(
+                        self._persist_display_parent_sync,
+                        fork_conv_id,
+                        source_dp_id,
+                    )
+                    if wrote_dp:
+                        fork_rec = self._conversation_records.get(fork_conv_id)
+                        if fork_rec is not None:
+                            fork_rec.has_display_parent = True
+                            fork_rec.display_parent_conversation_id = source_dp_id
+                            fork_rec.cached_info = None
             except Exception:
                 safe_rmtree(fork_dir)
                 raise
 
         state = await fork_event_service.get_state()
-        return _compose_conversation_info(
-            fork_event_service.stored, state, self._children_of(fork_conv_id)
+        return self._compose_record_info(
+            fork_conv_id,
+            fork_event_service.stored,
+            state,
+            sub_conversation_ids=self._children_of(fork_conv_id),
         )
 
     async def start_child_conversation(
@@ -2488,8 +2969,11 @@ class ConversationService:
 
         await event_service.navigate_to(event_id)
         state = await event_service.get_state()
-        return _compose_conversation_info(
-            event_service.stored, state, self._children_of(conversation_id)
+        return self._compose_record_info(
+            conversation_id,
+            event_service.stored,
+            state,
+            sub_conversation_ids=self._children_of(conversation_id),
         )
 
     async def __aenter__(self):
@@ -2833,10 +3317,18 @@ class ConversationService:
                     pending.setdefault(secret_name, binding)
             raise
 
+        prev_rec = self._conversation_records.get(stored.id)
         event_services[stored.id] = event_service
         self._conversation_records[stored.id] = _ConversationRecord(
             stored=event_service.stored,
             execution_status=state.execution_status,
+            has_display_parent=prev_rec.has_display_parent if prev_rec else False,
+            display_parent_conversation_id=(
+                prev_rec.display_parent_conversation_id if prev_rec else None
+            ),
+            display_parent_updated_at=(
+                prev_rec.display_parent_updated_at if prev_rec else None
+            ),
         )
         return event_service
 

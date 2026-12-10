@@ -73,6 +73,14 @@ export interface ConversationInfo {
   created_at?: string;
   updated_at?: string;
   tags?: Record<string, string>;
+  parent_conversation_id?: string | null;
+  /**
+   * ID of the conversation this one is grouped beneath for display.
+   * `null` for top-level display. Legacy records without this field
+   * fall back to `parent_conversation_id`.
+   */
+  display_parent_conversation_id?: string | null;
+  sub_conversation_ids?: string[];
   /**
    * HEAD of the conversation tree: the parent of the next appended event.
    * `null` means an empty tree (or, for pre-feature conversations, the linear
@@ -129,6 +137,13 @@ export interface CreateConversationRequest {
   workspace: Record<string, unknown>;
   hook_config?: HookConfig | null;
   user_id?: string | null;
+  parent_conversation_id?: string | null;
+  /**
+   * Optional ID of the conversation this one is grouped beneath for display.
+   * Omit on create to materialize `parent_conversation_id`; send `null` for
+   * top-level display.
+   */
+  display_parent_conversation_id?: string | null;
 }
 
 export interface CreateACPConversationRequest {
@@ -141,11 +156,23 @@ export interface CreateACPConversationRequest {
   workspace: Record<string, unknown>;
   hook_config?: HookConfig | null;
   user_id?: string | null;
+  parent_conversation_id?: string | null;
+  /**
+   * Optional ID of the conversation this one is grouped beneath for display.
+   * Omit on create to materialize `parent_conversation_id`; send `null` for
+   * top-level display.
+   */
+  display_parent_conversation_id?: string | null;
 }
 
 export interface UpdateConversationRequest {
   title?: string;
   tags?: Record<string, string>;
+  /**
+   * New display parent conversation ID. Omit to leave unchanged;
+   * send `null` to display at top level.
+   */
+  display_parent_conversation_id?: string | null;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
 }
